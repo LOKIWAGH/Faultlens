@@ -1,8 +1,206 @@
-from fastapi import FastAPI
+import os
+import time
+import logging
+import asyncio
+
+from fastapi import FastAPI, Query
+
+from opentelemetry import trace, metrics
+# pyrefly: ignore[missing-import]
+from opentelemetry.sdk.resources import Resource
+
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+# pyrefly: ignore[missing-import]
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+    OTLPSpanExporter,
+)
+
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
+    OTLPMetricExporter,
+)
+
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+    OTLPLogExporter,
+)
+
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+
+# --------------------------------------------------
+# OpenTelemetry configuration
+# --------------------------------------------------
+
+OTLP_ENDPOINT = os.getenv(
+    "OTEL_EXPORTER_OTLP_ENDPOINT",
+    "http://localhost:4317",
+)
+
+resource = Resource.create({
+    "service.name": "order-service",
+    "service.version": "0.1.0",
+})
+
+
+# Traces -> Tempo through OTel Collector
+tracer_provider = TracerProvider(resource=resource)
+
+tracer_provider.add_span_processor(
+    BatchSpanProcessor(
+        OTLPSpanExporter(
+            endpoint=OTLP_ENDPOINT,
+            insecure=True,
+        ),
+        schedule_delay_millis=1000,
+    )
+)
+
+trace.set_tracer_provider(tracer_provider)
+
+
+# Metrics -> OTel Collector -> Prometheus
+metric_reader = PeriodicExportingMetricReader(
+    OTLPMetricExporter(
+        endpoint=OTLP_ENDPOINT,
+        insecure=True,
+    ),
+    export_interval_millis=10000,
+)
+
+meter_provider = MeterProvider(
+    resource=resource,
+    metric_readers=[metric_reader],
+)
+
+metrics.set_meter_provider(meter_provider)
+
+
+# Logs -> Loki through OTel Collector
+logger_provider = LoggerProvider(resource=resource)
+
+logger_provider.add_log_record_processor(
+    BatchLogRecordProcessor(
+        OTLPLogExporter(
+            endpoint=OTLP_ENDPOINT,
+            insecure=True,
+        ),
+        schedule_delay_millis=1000,
+    )
+)
+
+otel_logging_handler = LoggingHandler(
+    level=logging.INFO,
+    logger_provider=logger_provider,
+)
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger().addHandler(otel_logging_handler)
+
+logger = logging.getLogger("order-service")
+
+
+# --------------------------------------------------
+# Custom metrics
+# --------------------------------------------------
+
+meter = metrics.get_meter("order-service")
+
+request_counter = meter.create_counter(
+    name="faultlens_test_requests",
+    description="Number of FaultLens telemetry test requests",
+    unit="1",
+)
+
+request_duration = meter.create_histogram(
+    name="faultlens_test_request_duration_ms",
+    description="Duration of FaultLens telemetry test requests",
+    unit="ms",
+)
+
+
+# --------------------------------------------------
+# FastAPI application
+# --------------------------------------------------
 
 app = FastAPI(title="Order Service")
+
+tracer = trace.get_tracer("order-service")
 
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "order-service"}
+    return {
+        "status": "ok",
+        "service": "order-service",
+    }
+
+
+@app.get("/test/telemetry")
+async def telemetry_test(
+    delay_ms: int = Query(default=50, ge=0, le=5000),
+):
+    start_time = time.perf_counter()
+
+    with tracer.start_as_current_span(
+        "faultlens.telemetry_test"
+    ) as span:
+
+        span.set_attribute(
+            "faultlens.test.delay_ms",
+            delay_ms,
+        )
+
+        span.set_attribute(
+            "service.name",
+            "order-service",
+        )
+
+        logger.info(
+            "FaultLens telemetry test request received",
+            extra={
+                "test_endpoint": "/test/telemetry",
+                "delay_ms": delay_ms,
+            },
+        )
+
+        # Simulated work / latency
+        await asyncio.sleep(delay_ms / 1000)
+
+        duration_ms = (
+            time.perf_counter() - start_time
+        ) * 1000
+
+        request_counter.add(1)
+
+        request_duration.record(duration_ms)
+
+        logger.info(
+            "FaultLens telemetry test request completed",
+            extra={
+                "duration_ms": round(duration_ms, 2),
+            },
+        )
+
+        span.set_attribute(
+            "faultlens.test.duration_ms",
+            round(duration_ms, 2),
+        )
+
+    return {
+        "status": "ok",
+        "service": "order-service",
+        "delay_ms": delay_ms,
+        "duration_ms": round(duration_ms, 2),
+    }
+
+
+# Instrument FastAPI requests
+FastAPIInstrumentor.instrument_app(
+    app,
+    tracer_provider=tracer_provider,
+    meter_provider=meter_provider,
+)
