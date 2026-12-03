@@ -1,2 +1,10 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
+psycopg[binary]>=3.2.0
+httpx>=0.28.0
+python-dotenv>=1.0.0
+opentelemetry-distro
+opentelemetry-exporter-otlp
+opentelemetry-instrumentation-fastapi
+opentelemetry-instrumentation-httpx
+opentelemetry-instrumentation-psycopg
