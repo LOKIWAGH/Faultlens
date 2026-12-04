@@ -5,12 +5,22 @@ import time
 
 import httpx
 from fastapi import FastAPI, HTTPException
-
-app = FastAPI(title="FaultLens Engine")
+app = FastAPI(
+    title="FaultLens Engine",
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False
+    }
+)
 
 PROMETHEUS_URL = os.getenv(
     "PROMETHEUS_URL",
     "http://localhost:9090"
+)
+LOKI_URL = os.getenv(
+    "LOKI_URL",
+    "http://localhost:3100"
 )
 
 
@@ -58,17 +68,18 @@ async def prometheus_check():
 
 @app.get("/diagnose")
 async def diagnose():
-    # Prometheus: accumulated histogram average
+    # Prometheus: recent 5-minute average latency
     latency_query = (
-        "sum("
+        "sum(rate("
         "faultlens_test_request_duration_ms_milliseconds_sum"
-        ")"
+        "[5m]))"
         " / "
-        "sum("
+        "sum(rate("
         "faultlens_test_request_duration_ms_milliseconds_count"
-        ")"
+        "[5m]))"
     )
 
+    # Prometheus: request rate over the last 5 minutes
     request_rate_query = (
         "sum(rate("
         "faultlens_test_request_duration_ms_milliseconds_count"
@@ -84,21 +95,21 @@ async def diagnose():
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
 
-            # Fetch Prometheus latency
+            # Fetch recent latency
             latency_response = await client.get(
                 f"{PROMETHEUS_URL}/api/v1/query",
                 params={"query": latency_query}
             )
 
-            # Fetch Prometheus request rate
+            # Fetch request rate
             rate_response = await client.get(
                 f"{PROMETHEUS_URL}/api/v1/query",
                 params={"query": request_rate_query}
             )
 
-            # Fetch Loki logs
+            # Fetch recent application logs
             log_response = await client.get(
-                "http://localhost:3100/loki/api/v1/query_range",
+                f"{LOKI_URL}/loki/api/v1/query_range",
                 params={
                     "query": log_query,
                     "start": start_time,
@@ -126,19 +137,28 @@ async def diagnose():
                 detail="Telemetry query failed"
             )
 
-        # Process latency results
+        # Process Prometheus results
         latency_results = latency_data["data"]["result"]
         rate_results = rate_data["data"]["result"]
 
         if not latency_results:
             return {
                 "status": "insufficient_telemetry",
-                "message": "No latency metric found in Prometheus."
+                "message": (
+                    "No recent latency observations found "
+                    "in the last 5 minutes."
+                )
             }
 
-        average_latency_ms = float(
-            latency_results[0]["value"][1]
-        )
+        latency_value = latency_results[0]["value"][1]
+
+        if latency_value in ("NaN", "+Inf", "-Inf"):
+            return {
+                "status": "insufficient_telemetry",
+                "message": "Recent latency metric is not valid."
+            }
+
+        average_latency_ms = float(latency_value)
 
         request_rate = (
             float(rate_results[0]["value"][1])
@@ -149,7 +169,7 @@ async def diagnose():
         if not math.isfinite(average_latency_ms):
             return {
                 "status": "insufficient_telemetry",
-                "message": "Average latency metric is not valid."
+                "message": "Recent average latency is not finite."
             }
 
         if not math.isfinite(request_rate) or request_rate < 0:
@@ -175,8 +195,8 @@ async def diagnose():
             diagnosis = "elevated_latency"
             severity = "warning"
             explanation = (
-                "Recorded average request latency is above "
-                "the initial threshold."
+                "Recent average request latency is above "
+                "the configured threshold."
             )
             next_check = (
                 "Inspect database latency, database error logs, "
@@ -186,8 +206,8 @@ async def diagnose():
             diagnosis = "latency_normal"
             severity = "info"
             explanation = (
-                "Recorded average request latency is within "
-                "the initial threshold."
+                "Recent average request latency is within "
+                "the configured threshold."
             )
             next_check = (
                 "Continue monitoring latency and check logs "
@@ -209,9 +229,7 @@ async def diagnose():
                     request_rate, 2
                 ),
                 "threshold_ms": threshold_ms,
-                "measurement_window": (
-                    "Accumulated histogram observations"
-                ),
+                "measurement_window": "Last 5 minutes",
                 "log_count": len(log_entries),
                 "recent_logs": log_entries
             },
@@ -234,6 +252,7 @@ async def diagnose():
         )
 
 
+
 @app.get("/evidence/logs")
 async def get_log_evidence():
     query = '{service_name="order-service"}'
@@ -241,7 +260,7 @@ async def get_log_evidence():
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(
-                "http://localhost:3100/loki/api/v1/query_range",
+                f"{LOKI_URL}/loki/api/v1/query_range",
                 params={
                     "query": query,
                     "limit": 10,
@@ -293,18 +312,20 @@ import re
 import time
 
 
+
 @app.get("/root-cause")
 async def root_cause_analysis():
+    # Recent 5-minute average latency
     latency_query = (
-        "sum("
+        "sum(rate("
         "faultlens_test_request_duration_ms_milliseconds_sum"
-        ") / sum("
+        "[5m])) / sum(rate("
         "faultlens_test_request_duration_ms_milliseconds_count"
-        ")"
+        "[5m]))"
     )
 
     end_time = int(time.time())
-    start_time = end_time - 3600
+    start_time = end_time - 300  # Last 5 minutes
 
     log_query = '{service_name="order-service"}'
 
@@ -316,7 +337,7 @@ async def root_cause_analysis():
             )
 
             log_response = await client.get(
-                "http://localhost:3100/loki/api/v1/query_range",
+                f"{LOKI_URL}/loki/api/v1/query_range",
                 params={
                     "query": log_query,
                     "start": start_time,
@@ -346,8 +367,13 @@ async def root_cause_analysis():
         if not metric_results:
             return {
                 "status": "insufficient_telemetry",
+                "analysis_status": "insufficient_evidence",
                 "root_cause": None,
-                "message": "No latency metric available."
+                "confidence": "none",
+                "message": (
+                    "No recent latency observations found "
+                    "in the last 5 minutes."
+                )
             }
 
         average_latency_ms = float(
@@ -357,7 +383,9 @@ async def root_cause_analysis():
         if not math.isfinite(average_latency_ms):
             return {
                 "status": "insufficient_telemetry",
+                "analysis_status": "insufficient_evidence",
                 "root_cause": None,
+                "confidence": "none",
                 "message": "Latency value is invalid."
             }
 
@@ -374,8 +402,19 @@ async def root_cause_analysis():
                     "message": message
                 })
 
-        # Rule-based evidence patterns
+        # Root-cause evidence rules
         rules = [
+            {
+                "cause": "database_fault_injection",
+                "description": (
+                    "A controlled database fault or slowdown "
+                    "was recorded in recent application logs."
+                ),
+                "pattern": (
+                    r"(?i)(database fault enabled|"
+                    r"database slowdown active)"
+                )
+            },
             {
                 "cause": "database_timeout_or_error",
                 "description": (
@@ -398,7 +437,8 @@ async def root_cause_analysis():
                 ),
                 "pattern": (
                     r"(?i)(pool|connection)"
-                    r".*(exhaust|timeout|timed out|refused|limit)"
+                    r".*(exhaust|timeout|timed out|"
+                    r"refused|limit)"
                 )
             },
             {
@@ -408,7 +448,8 @@ async def root_cause_analysis():
                     "was found in logs."
                 ),
                 "pattern": (
-                    r"(?i)payment.*(error|failed|timeout|exception)"
+                    r"(?i)payment.*"
+                    r"(error|failed|timeout|exception)"
                 )
             },
             {
@@ -418,7 +459,8 @@ async def root_cause_analysis():
                     "pattern was found in logs."
                 ),
                 "pattern": (
-                    r"(?i)(exception|traceback|internal server error)"
+                    r"(?i)(exception|traceback|"
+                    r"internal server error)"
                 )
             }
         ]
@@ -427,12 +469,15 @@ async def root_cause_analysis():
         matched_logs = []
 
         for rule in rules:
+            current_matches = []
+
             for log in logs:
                 if re.search(rule["pattern"], log["message"]):
-                    matched_rule = rule
-                    matched_logs.append(log)
+                    current_matches.append(log)
 
-            if matched_rule:
+            if current_matches:
+                matched_rule = rule
+                matched_logs = current_matches
                 break
 
         threshold_ms = 250.0
@@ -449,8 +494,8 @@ async def root_cause_analysis():
             root_cause = matched_rule["cause"]
             confidence = "low"
             explanation = (
-                "An error pattern was found, but elevated "
-                "latency is not currently detected."
+                "A matching error or fault log was found, "
+                "but elevated latency is not currently detected."
             )
 
         elif latency_is_high:
@@ -459,7 +504,7 @@ async def root_cause_analysis():
             confidence = "none"
             explanation = (
                 "Latency is elevated, but recent logs do not "
-                "contain a matching root-cause error pattern."
+                "contain a matching root-cause evidence pattern."
             )
 
         else:
@@ -467,7 +512,7 @@ async def root_cause_analysis():
             root_cause = None
             confidence = "none"
             explanation = (
-                "Latency is within the initial threshold "
+                "Latency is within the configured threshold "
                 "and no matching error pattern was found."
             )
 
@@ -482,13 +527,17 @@ async def root_cause_analysis():
                     average_latency_ms, 2
                 ),
                 "latency_threshold_ms": threshold_ms,
+                "measurement_window": "Last 5 minutes",
                 "logs_scanned": len(logs),
                 "matching_logs": matched_logs[:10]
             },
             "next_check": (
                 "Inspect database query duration and traces "
                 "to confirm the suspected cause."
-                if root_cause == "database_timeout_or_error"
+                if root_cause in (
+                    "database_fault_injection",
+                    "database_timeout_or_error"
+                )
                 else
                 "Inspect application traces and service logs "
                 "to locate the slow operation."
@@ -506,3 +555,97 @@ async def root_cause_analysis():
             status_code=502,
             detail="Prometheus or Loki returned an HTTP error."
         )
+
+
+
+
+@app.get("/recovery")
+async def recovery_verification():
+    latency_query = (
+        "sum(rate("
+        "faultlens_test_request_duration_ms_milliseconds_sum"
+        "[5m])) / sum(rate("
+        "faultlens_test_request_duration_ms_milliseconds_count"
+        "[5m]))"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{PROMETHEUS_URL}/api/v1/query",
+                params={"query": latency_query}
+            )
+
+        response.raise_for_status()
+        data = response.json()
+
+        if data.get("status") != "success":
+            raise HTTPException(
+                status_code=502,
+                detail="Prometheus query failed."
+            )
+
+        results = data.get("data", {}).get("result", [])
+
+        if not results:
+            return {
+                "status": "insufficient_telemetry",
+                "recovery_status": "unknown",
+                "message": (
+                    "No recent latency samples available "
+                    "to verify recovery."
+                )
+            }
+
+        average_latency_ms = float(results[0]["value"][1])
+
+        if not math.isfinite(average_latency_ms):
+            return {
+                "status": "insufficient_telemetry",
+                "recovery_status": "unknown",
+                "message": "Latency value is invalid."
+            }
+
+        threshold_ms = 250.0
+
+        if average_latency_ms <= threshold_ms:
+            recovery_status = "recovered"
+            message = (
+                "Recent average latency is within the "
+                "configured threshold."
+            )
+        else:
+            recovery_status = "still_degraded"
+            message = (
+                "Recent average latency is above the "
+                "configured threshold."
+            )
+
+        return {
+            "status": "success",
+            "recovery_status": recovery_status,
+            "average_latency_ms": round(
+                average_latency_ms, 2
+            ),
+            "latency_threshold_ms": threshold_ms,
+            "measurement_window": "Last 5 minutes",
+            "message": message
+        }
+
+    except httpx.RequestError:
+        raise HTTPException(
+            status_code=503,
+            detail="Cannot connect to Prometheus."
+        )
+
+    except httpx.HTTPStatusError:
+        raise HTTPException(
+            status_code=502,
+            detail="Prometheus returned an HTTP error."
+        )
+
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8003)
