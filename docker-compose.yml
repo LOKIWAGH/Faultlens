@@ -19,5 +19,140 @@ services:
       retries: 5
       start_period: 10s
 
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: faultlens-loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./observability/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: faultlens-tempo
+    restart: unless-stopped
+    command: ["-config.file=/etc/tempo.yaml"]
+    ports:
+      - "3200:3200"
+    volumes:
+      - ./observability/tempo/tempo-config.yaml:/etc/tempo.yaml:ro
+      - tempo_data:/var/tempo
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.114.0
+    container_name: faultlens-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "8889:8889"
+    volumes:
+      - ./observability/otel-collector/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    depends_on:
+      - loki
+      - tempo
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: faultlens-prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - otel-collector
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    container_name: faultlens-grafana
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+      - tempo
+
+
+  order-service:
+    image: python:3.12-slim
+    container_name: faultlens-order-service
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./services/order-service:/app
+    command: sh -c "pip install --no-cache-dir -r requirements.txt && python -m uvicorn main:app --host 0.0.0.0 --port 8001"
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      PAYMENT_SERVICE_URL: http://payment-service:8002
+      PAYMENT_TIMEOUT_SECONDS: "15"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+    ports:
+      - "8001:8001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      payment-service:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+
+  payment-service:
+    image: python:3.12-slim
+    container_name: faultlens-payment-service
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./services/payment-service:/app
+    command: sh -c "pip install --no-cache-dir -r requirements.txt && python -m uvicorn main:app --host 0.0.0.0 --port 8002"
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+    ports:
+      - "8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+
+
+  faultlens-engine:
+    image: python:3.12-slim
+    container_name: faultlens-engine
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./faultlens-engine:/app
+    command: sh -c "pip install --no-cache-dir -r requirements.txt && python -m uvicorn main:app --host 0.0.0.0 --port 8003"
+    environment:
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+    ports:
+      - "8003:8003"
+    depends_on:
+      - prometheus
+      - loki
+      - order-service
+
+
+
 volumes:
   postgres_data:
+  loki_data:
+  tempo_data:
+  prometheus_data:
+  grafana_data:
