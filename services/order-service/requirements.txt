@@ -3,10 +3,10 @@ uvicorn[standard]>=0.30.0
 psycopg[binary]>=3.2.0
 httpx>=0.28.0
 python-dotenv>=1.0.0
-opentelemetry-api
-opentelemetry-sdk
-opentelemetry-distro
-opentelemetry-exporter-otlp
+opentelemetry-api<1.40.0
+opentelemetry-sdk<1.40.0
+opentelemetry-distro<0.61b0
+opentelemetry-exporter-otlp<1.40.0
 opentelemetry-instrumentation-fastapi
 opentelemetry-instrumentation-httpx
 opentelemetry-instrumentation-psycopg
