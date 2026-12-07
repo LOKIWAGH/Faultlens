@@ -30,3 +30,5 @@ out/
 *.swo
 .DS_Store
 Thumbs.db
+
+frontend/tsconfig.tsbuildinfo

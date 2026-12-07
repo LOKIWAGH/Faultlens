@@ -12,7 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from opentelemetry import trace, metrics
@@ -43,7 +43,7 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 # Environment and application configuration
 # --------------------------------------------------
 
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+load_dotenv()
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 
@@ -156,12 +156,45 @@ request_duration = meter.create_histogram(
     unit="ms",
 )
 
+http_request_duration_seconds = meter.create_histogram(
+    name="http_request_duration",
+    description="HTTP request duration in seconds",
+    unit="s",
+)
+
+http_requests_total = meter.create_counter(
+    name="http_requests",
+    description="Total HTTP requests",
+    unit="1",
+)
+
 
 # --------------------------------------------------
 # FastAPI application
 # --------------------------------------------------
 
 app = FastAPI(title="Order Service")
+
+
+@app.middleware("http")
+async def record_http_metrics(request: Request, call_next):
+    start = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", request.url.path)
+        attrs = {
+            "service.name": "order-service",
+            "http.method": request.method,
+            "http.route": route_path,
+            "http.status_code": str(status_code),
+        }
+        http_request_duration_seconds.record(time.perf_counter() - start, attrs)
+        http_requests_total.add(1, attrs)
 
 tracer = trace.get_tracer("order-service")
 
@@ -325,6 +358,9 @@ def create_order(request: OrderRequest):
             (time.perf_counter() - start) * 1000,
             2,
         )
+
+        request_counter.add(1)
+        request_duration.record(latency)
 
         logger.info(
             "Order completed order_id=%s status=%s latency_ms=%s",

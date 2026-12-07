@@ -1,5 +1,6 @@
 
 import os
+import time
 import logging
 from uuid import UUID, uuid4
 from decimal import Decimal
@@ -8,17 +9,64 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
+from opentelemetry import metrics
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
 
-load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+load_dotenv()
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+OTLP_ENDPOINT = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("payment-service")
 
+otel_resource = Resource.create({"service.name": "payment-service", "service.version": "0.1.0"})
+metric_reader = PeriodicExportingMetricReader(
+    OTLPMetricExporter(endpoint=OTLP_ENDPOINT, insecure=True),
+    export_interval_millis=10000,
+)
+meter_provider = MeterProvider(resource=otel_resource, metric_readers=[metric_reader])
+metrics.set_meter_provider(meter_provider)
+meter = metrics.get_meter("payment-service")
+
+http_request_duration_seconds = meter.create_histogram(
+    name="http_request_duration",
+    description="HTTP request duration in seconds",
+    unit="s",
+)
+http_requests_total = meter.create_counter(
+    name="http_requests",
+    description="Total HTTP requests",
+    unit="1",
+)
+
 app = FastAPI(title="Payment Service")
+
+
+@app.middleware("http")
+async def record_http_metrics(request: Request, call_next):
+    start = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", request.url.path)
+        attrs = {
+            "service.name": "payment-service",
+            "http.method": request.method,
+            "http.route": route_path,
+            "http.status_code": str(status_code),
+        }
+        http_request_duration_seconds.record(time.perf_counter() - start, attrs)
+        http_requests_total.add(1, attrs)
 
 
 def get_db():
