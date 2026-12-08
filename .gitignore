@@ -2,7 +2,7 @@
 .env
 .env.local
 .env.*.local
-
+frontend/.htpasswd
 # Python virtual environments
 venv/
 .venv/
